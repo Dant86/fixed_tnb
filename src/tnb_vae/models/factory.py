@@ -1,6 +1,8 @@
 """Construct probabilistic models from their typed descriptors."""
 
 from tnb_vae.models.prob_models import (
+    anisotropic_gaussian,
+    anisotropic_stnb,
     base,
     bernoulli,
     gaussian,
@@ -10,7 +12,9 @@ from tnb_vae.models.prob_models import (
 )
 
 type ProbModelDescriptor = (
-    bernoulli.BernoulliDescriptor
+    anisotropic_gaussian.AnisotropicGaussianDescriptor
+    | anisotropic_stnb.AnisotropicSphericalTNBBetaDescriptor
+    | bernoulli.BernoulliDescriptor
     | gaussian.GaussianDescriptor
     | power_spherical.PowerSphericalDescriptor
     | spherical_tnbbeta.SphericalTNBBetaDescriptor
@@ -30,6 +34,10 @@ def build_prob_model(descriptor: ProbModelDescriptor) -> base.ProbabilisticModel
     Raises:
         TypeError: If the descriptor type is unsupported.
     """
+    if isinstance(descriptor, anisotropic_gaussian.AnisotropicGaussianDescriptor):
+        return anisotropic_gaussian.AnisotropicGaussianModel(descriptor)
+    if isinstance(descriptor, anisotropic_stnb.AnisotropicSphericalTNBBetaDescriptor):
+        return anisotropic_stnb.AnisotropicSphericalTNBBetaModel(descriptor)
     if isinstance(descriptor, bernoulli.BernoulliDescriptor):
         return bernoulli.BernoulliModel(descriptor)
     if isinstance(descriptor, spherical_tnbbeta.SphericalTNBBetaDescriptor):

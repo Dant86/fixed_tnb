@@ -1,4 +1,4 @@
-"""Train a spherical VAE and stream training/test metrics to JSONL."""
+"""Train a VAE and stream training/test metrics to JSONL."""
 
 import argparse
 import dataclasses
@@ -9,11 +9,13 @@ import pathlib
 import typing
 
 import torch
+from torch import distributions
 from torch.utils import data as torch_data
 
 from tnb_vae import data, presets, serialization, vae
 from tnb_vae.data import embeddings
-from tnb_vae.distributions import spherical
+from tnb_vae.distributions import AnisotropicSphericalTNBBeta, spherical
+from tnb_vae.distributions._spherical import log_surface_area
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ class BatchMetrics:
     """Differentiable minibatch means of KL and reconstruction log likelihood.
 
     Attributes:
-        kl: Mean KL divergence to the uniform spherical prior.
+        kl: Mean KL divergence to the posterior family’s prior.
         ll: Mean reconstruction log likelihood, summed over features.
     """
 
@@ -147,10 +149,10 @@ def parse_args() -> CLIArgs:
 def compute_metrics(
     model: vae.VAE, inputs: torch.Tensor, num_samples: int
 ) -> BatchMetrics:
-    """Compute differentiable minibatch means for the spherical VAE objective.
+    """Compute differentiable minibatch means for the VAE objective.
 
     Args:
-        model: VAE with a supported spherical posterior and uniform prior.
+        model: VAE with a supported spherical or Gaussian posterior.
         inputs: Batch of observations with shape [batch, features].
         num_samples: Number of reparameterized samples per observation.
 
@@ -158,7 +160,7 @@ def compute_metrics(
         KL and log likelihood averaged over observations and Monte Carlo samples.
 
     Raises:
-        TypeError: If the posterior does not support the spherical KL objective.
+        TypeError: If the posterior family is unsupported.
         ValueError: If num_samples is not positive.
         FloatingPointError: If a metric is nonfinite.
     """
@@ -167,10 +169,37 @@ def compute_metrics(
     parameter = next(model.parameters())
     inputs = inputs.to(device=parameter.device, dtype=parameter.dtype)
     posterior = model.encode(inputs)
-    if not isinstance(posterior, spherical.SphericalPosterior):
-        raise TypeError("Training requires a supported spherical posterior.")
+    if not (
+        isinstance(
+            posterior,
+            (
+                spherical.SphericalPosterior,
+                AnisotropicSphericalTNBBeta,
+                distributions.LowRankMultivariateNormal,
+            ),
+        )
+        or (
+            isinstance(posterior, distributions.Independent)
+            and isinstance(posterior.base_dist, distributions.Normal)
+            and posterior.reinterpreted_batch_ndims == 1
+        )
+    ):
+        raise TypeError(
+            "Training requires a supported spherical or Gaussian posterior."
+        )
     latent = posterior.rsample((num_samples,))
-    kl = posterior.kl_to_uniform().mean()
+    if isinstance(posterior, spherical.SphericalPosterior):
+        kl = posterior.kl_to_uniform().mean()
+    elif isinstance(posterior, AnisotropicSphericalTNBBeta):
+        kl = posterior.log_prob(latent).mean() + log_surface_area(
+            posterior.event_shape[0]
+        )
+    else:
+        # Analytic cross-entropy against N(0, I) uses only the marginal variances.
+        cross_entropy = 0.5 * (
+            posterior.mean.square() + posterior.variance + math.log(2 * math.pi)
+        ).sum(dim=-1)
+        kl = (cross_entropy - posterior.entropy()).mean()
     ll = model.decode(latent).log_prob(inputs).sum(dim=-1).mean()
     metrics = BatchMetrics(kl, ll)
     if not all(torch.isfinite(value).item() for value in (kl, ll, metrics.elbo)):

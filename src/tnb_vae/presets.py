@@ -1,11 +1,14 @@
 """Named, instantiated VAE configuration presets."""
 
+import dataclasses
 import pathlib
 
 from tnb_vae import vae
 from tnb_vae.data import embeddings, mnist
 from tnb_vae.models.backbones import shallow_mlp
 from tnb_vae.models.prob_models import (
+    anisotropic_gaussian,
+    anisotropic_stnb,
     bernoulli,
     gaussian,
     power_spherical,
@@ -27,6 +30,30 @@ CONFIG_REGISTRY.register(
         dataset=mnist.MNISTDescriptor(pathlib.Path("data/mnist")),
     ),
 )
+
+
+_MNIST = CONFIG_REGISTRY["mnist_vae"]
+_MNIST_ENCODER = _MNIST.posterior.backbone
+_MNIST_LATENT_DIM = _MNIST.posterior.output_dim
+for _structure, _rank in (("diagonal", None), ("low_rank", 1)):
+    CONFIG_REGISTRY.register(
+        f"mnist_vae_anisotropic_gaussian_{_structure}",
+        dataclasses.replace(
+            _MNIST,
+            posterior=anisotropic_gaussian.AnisotropicGaussianDescriptor(
+                _MNIST_ENCODER, _MNIST_LATENT_DIM, _rank
+            ),
+        ),
+    )
+    CONFIG_REGISTRY.register(
+        f"mnist_vae_anisotropic_stnb_{_structure}",
+        dataclasses.replace(
+            _MNIST,
+            posterior=anisotropic_stnb.AnisotropicSphericalTNBBetaDescriptor(
+                _MNIST_ENCODER, _MNIST_LATENT_DIM, _rank
+            ),
+        ),
+    )
 
 
 _LANGUAGE = embeddings.EmbeddingDatasetDescriptor(pathlib.Path("data/language"))

@@ -17,6 +17,86 @@ Ruff checks Google-style docstrings, import ordering, and common Python issues.
 Pyright uses standard mode. Both check `src/`, `tests/`, and the MNIST ingestion
 script, plus the training script. Other apps and notebooks are outside these checks.
 
+## Study anisotropic spherical posteriors
+
+Open [the fixed-posterior experiment](notebooks/anisotropic_posterior_study.ipynb)
+with `uv run jupyter lab`. The default profile fits five spherical families
+directly with three seeds, plots paired ELBO differences, fit time, and held-out
+Monte Carlo variance, and checks the evidence by quadrature on the two-sphere.
+Use `TNB_EXPERIMENT_PROFILE=smoke uv run jupyter lab` for a short run or
+`TNB_EXPERIMENT_PROFILE=sweep uv run jupyter lab` for the larger preset.
+Euclidean Gaussian baselines use an analytic tangent-space proxy KL.
+
+```python
+from tnb_vae.distributions import AnisotropicSphericalTNBBeta
+
+posterior = AnisotropicSphericalTNBBeta(p, q, mu, diagonal=log_precision)
+# For structured precision, pass low_rank=B in place of diagonal=log_precision.
+z = posterior.rsample((128,))
+log_density = posterior.log_prob(z)
+```
+
+For ambient dimension `d` and tangent dimension `n = d - 1`, the diagonal
+parameter contains `n` log precisions. Subtracting their mean removes the common
+scale. The low-rank parameter has shape `[..., n, rank]`. Its precision is
+`P = (I + B Bᵀ) / det(I + B Bᵀ)^(1/n)` and its tangent covariance is
+`Λ = P⁻¹`. Both variants use the existing Householder tangent frame. The frame
+changes chart at `mu[..., 0] == 0`, so orientation-dependent gradients are local
+to a chart. Initialize a learnable low-rank factor with small nonzero entries.
+The gradient of `B Bᵀ` vanishes at `B = 0`.
+
+Following Definition 1.32 and Proposition 1.33 of *Hyperspherical VAEs*,
+the base ACG has variance `δ = 1 - q` along `mu` and determinant-one covariance
+`Λ` on the tangent space. Draw a Gaussian with those blocks, normalize it, and
+multiply the latitude odds by `p / (1 - p)`. The equivalent implementation adds
+`logit(p)` to the log odds. The constructor validates `0 < p < 1` and
+`0 <= q < 1` by default. The direction-specific
+`q(v) = 1 - δ vᵀ P v` can be negative. The Gaussian construction covers this
+case directly.
+
+To see the normalizer, set `t = muᵀ x`, `r = 2p - 1`, `k = 1 - r²`, and
+let `w` be the tangent coordinates of `x`. Undoing the shift gives
+`t₀ = (t - r)/(1 - r t)` and `w₀ = sqrt(k) w/(1 - r t)`. The inverse surface
+Jacobian is `k^((d - 1)/2)/(1 - r t)^(d - 1)`. Multiplying by the normalized ACG
+density with determinant factor `δ^(-1/2)` gives the surface density
+
+```text
+δ^((d - 1)/2) k^((d - 1)/2) (1 - r t)
+----------------------------------------------------
+area(S^(d-1)) [(t - r)² + δ k wᵀ P w]^(d/2)
+```
+
+The power of `δ` above includes the rescaling of the quadratic in Definition
+1.32 by `δ`. The determinant is in tangent coordinates. The result reduces to
+`SphericalTNBBeta` at `P = I` and has a finite limit at each pole.
+
+Diagonal sampling and scoring take `O(d)` per point. Low-rank setup uses the
+`rank × rank` Cholesky of `I + BᵀB`, with work `O(d rank² + rank³)` and
+`O(d rank)` parameter storage. Gaussian conditioning gives samples in
+`O(d rank + rank²)` per point, and density evaluation takes `O(d rank)`.
+Neither variant constructs an ambient covariance or precision matrix.
+The Gaussian helpers `isotropic_gaussian`, `diagonal_gaussian`, and
+`low_rank_gaussian` wrap PyTorch distributions with vector events. The last
+uses covariance `diag(scale²) + factor factorᵀ`.
+
+## Compare STNB and Gaussian VAE posteriors
+
+Open [the matched VAE study](notebooks/anisotropic_vae_study.ipynb) with
+`uv run jupyter lab`. It compares diagonal and low-rank STNB with ambient and
+projected Gaussian encoders under a common direction-only decoder. The projected
+Gaussian trains against its angular density using one-dimensional quadrature.
+A conventional radius-aware Gaussian VAE provides a separate control. The study
+includes frozen and learned decoders, spectrum and orientation controls, a
+radial-signal task, and local variational refinement.
+
+The notebook defaults to the exploratory `pilot` run. Set `TNB_VAE_STUDY=smoke`
+for a quick run, `standard` for the geometry matrix through dimension 128, or
+`large` for dimensions 128–512 with fixed and proportional ranks.
+`scale_pilot` runs the precision-matched comparison through dimension 512.
+`large_smoke` does a short check at dimensions 256 and 512.
+Set `TNB_VAE_DEVICE=cuda` to collect CUDA training timings and peak memory.
+CPU runs report timing and leave the device peak memory column empty.
+
 ## Prepare MNIST once
 
 ```sh

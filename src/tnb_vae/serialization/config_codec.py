@@ -8,6 +8,8 @@ from tnb_vae.data import embeddings, mnist
 from tnb_vae.models import factory
 from tnb_vae.models.backbones import shallow_mlp
 from tnb_vae.models.prob_models import (
+    anisotropic_gaussian,
+    anisotropic_stnb,
     bernoulli,
     gaussian,
     power_spherical,
@@ -22,6 +24,12 @@ def _encode_model(descriptor: factory.ProbModelDescriptor) -> dict[str, object]:
         tag = "bernoulli"
     elif isinstance(descriptor, spherical_tnbbeta.SphericalTNBBetaDescriptor):
         tag = "spherical_tnbbeta"
+    elif isinstance(descriptor, anisotropic_gaussian.AnisotropicGaussianDescriptor):
+        tag = "anisotropic_gaussian"
+        extra["rank"] = descriptor.rank
+    elif isinstance(descriptor, anisotropic_stnb.AnisotropicSphericalTNBBetaDescriptor):
+        tag = "anisotropic_stnb"
+        extra["rank"] = descriptor.rank
     elif isinstance(descriptor, gaussian.GaussianDescriptor):
         tag = "gaussian"
         extra["scale"] = descriptor.scale
@@ -91,8 +99,11 @@ def _positive_int(value: object, context: str) -> int:
 
 def _decode_model(value: object) -> factory.ProbModelDescriptor:
     fields = {"type", "backbone", "output_dim"}
-    if isinstance(value, dict) and value.get("type") == "gaussian":
-        fields.add("scale")
+    if isinstance(value, dict):
+        if value.get("type") == "gaussian":
+            fields.add("scale")
+        elif value.get("type") in ("anisotropic_gaussian", "anisotropic_stnb"):
+            fields.add("rank")
     model = _object(value, fields, "Model descriptor")
     backbone = _object(
         model["backbone"], {"type", "input_dim", "output_dim"}, "Backbone descriptor"
@@ -112,6 +123,16 @@ def _decode_model(value: object) -> factory.ProbModelDescriptor:
         return power_spherical.PowerSphericalDescriptor(descriptor, output_dim)
     if model["type"] == "von_mises_fisher":
         return von_mises_fisher.VonMisesFisherDescriptor(descriptor, output_dim)
+    if model["type"] in ("anisotropic_gaussian", "anisotropic_stnb"):
+        rank = model["rank"]
+        rank = None if rank is None else _positive_int(rank, "Model rank")
+        if model["type"] == "anisotropic_gaussian":
+            return anisotropic_gaussian.AnisotropicGaussianDescriptor(
+                descriptor, output_dim, rank
+            )
+        return anisotropic_stnb.AnisotropicSphericalTNBBetaDescriptor(
+            descriptor, output_dim, rank
+        )
     if model["type"] == "gaussian":
         scale = model["scale"]
         if (

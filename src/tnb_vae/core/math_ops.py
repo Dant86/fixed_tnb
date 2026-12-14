@@ -29,7 +29,11 @@ def householder_reflection(
     rho = 2 * torch.exp(-(functional.softplus(ell) + functional.softplus(-ell)) / 2)
 
     z = torch.cat([t.unsqueeze(-1), rho.unsqueeze(-1) * xi], dim=-1)
+    return apply_householder_frame(mu, z)
 
+
+def apply_householder_frame(mu: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Apply the symmetric orthogonal frame taking the first basis vector to mu."""
     e1 = torch.zeros_like(mu)
     e1[..., 0] = 1
 
@@ -42,7 +46,7 @@ def householder_reflection(
     u = e1 + sign * mu
     u = u / vector_norm(u, dim=-1, keepdim=True)
 
-    x = z - 2 * (u * z).sum(dim=-1, keepdim=True) * u
+    x = value - 2 * (u * value).sum(dim=-1, keepdim=True) * u
 
     return -sign * x
 
