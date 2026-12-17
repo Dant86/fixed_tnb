@@ -59,7 +59,9 @@ classes = result["held_out"]["classes"]           # [observations]
 true_latents = result["held_out"]["latents"]      # [observations, latent_dim]
 observations = result["held_out"]["observed"]     # [observations, observed_dim]
 gaussian = result["posterior_samples"]["gaussian"]  # [observations, draws, latent_dim]
-stnb = result["posterior_samples"]["stnb"]          # [observations, draws, latent_dim]
+stnb = result["posterior_samples"]["stnb"]        # [observations, draws, latent_dim]
+history = result["held_out_metrics"]["stnb"]     # epoch, nll, kl, elbo
+probes = result["probe_metrics"]["stnb"]         # linear_r2, kernel_r2, n_train, n_test
 ```
 
 The file includes the resolved CLI settings and the mixture weights,
@@ -69,3 +71,20 @@ For a geometry comparison, use class-colored plots within each model or
 compare pairwise angular distances to the teacher. When measuring angular
 distances for Gaussian draws, normalize them and keep the original radii
 available for a separate plot.
+
+
+Held-out NLL and KL are example-weighted means in nats per observation.
+The history records every 10th epoch and the final epoch for each model.
+ELBO is the negative sum of NLL and KL. Use `--eval-draws` to set the
+evaluation budget (64 by default).
+
+The linear and RBF kernel ridge probes predict the true teacher latent
+coordinates from posterior sample means. Both fit on the same seeded
+subset of training examples and report a single multi-output R² on
+the held-out split. The score divides the total squared residual by
+the total held-out variation across coordinates and subtracts from one.
+Constant held-out targets have an undefined score, which is saved as
+`None`. The RBF bandwidth uses the median nonzero pairwise distance
+between training features. Use `--probe-train-size` to set the training
+subset cap (2,048 by default) and `--probe-ridge` to set the ridge penalty
+(0.01 by default).

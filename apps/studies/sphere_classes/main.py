@@ -10,6 +10,7 @@ import torch
 
 from apps.studies.sphere_classes.dataset import generate_spherical_prior_data
 from apps.studies.sphere_classes.mixture import make_vmf_config
+from apps.studies.sphere_classes.probes import ridge_probe_metrics
 from tnb_vae.distributions import AnisotropicSphericalTNBBeta
 from tnb_vae.distributions._spherical import log_surface_area
 from tnb_vae.models import ProbabilisticModel, build_prob_model
@@ -76,11 +77,21 @@ def _parse_args() -> argparse.Namespace:
     train.add_argument("--hidden-dim", type=_positive_int, default=64)
     train.add_argument("--train-draws", type=_positive_int, default=32)
     train.add_argument("--posterior-draws", type=_positive_int, default=128)
+    train.add_argument("--eval-draws", type=_positive_int, default=64)
     train.add_argument("--learning-rate", type=_positive_float, default=1e-3)
     train.add_argument(
         "--seed", type=int, default=0, help="Training initialization and sampling seed."
     )
     train.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+
+    probe = parser.add_argument_group("ridge probes")
+    probe.add_argument(
+        "--probe-train-size",
+        type=_positive_int,
+        default=2048,
+        help="Maximum number of shared training examples used to fit both probes.",
+    )
+    probe.add_argument("--probe-ridge", type=_positive_float, default=0.01)
 
     args = parser.parse_args()
     args.observed_dim = args.observed_dim or args.latent_dim
@@ -93,9 +104,57 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _batch_terms(
+    encoder: ProbabilisticModel,
+    decoder: ProbabilisticModel,
+    batch: torch.Tensor,
+    draws: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    posterior = encoder(batch)
+    z = posterior.rsample((draws,))
+    nll = -decoder(z).log_prob(batch).sum(dim=-1).mean()
+    if isinstance(posterior, AnisotropicSphericalTNBBeta):
+        kl = posterior.log_prob(z).mean() + log_surface_area(posterior.event_shape[-1])
+    else:
+        cross_entropy = 0.5 * (
+            posterior.mean.square() + posterior.variance + math.log(2 * math.pi)
+        ).sum(dim=-1)
+        kl = (cross_entropy - posterior.entropy()).mean()
+    return nll, kl
+
+
+@torch.no_grad()
+def _held_out_metrics(
+    encoder: ProbabilisticModel,
+    decoder: ProbabilisticModel,
+    observations: torch.Tensor,
+    args: argparse.Namespace,
+) -> tuple[float, float]:
+    device = observations.device
+    devices = [device] if device.type == "cuda" else []
+    totals = observations.new_zeros(2)
+    # Use the same evaluation seed at each epoch and restore the training RNG.
+    with torch.random.fork_rng(devices=devices):
+        cpu_rng = torch.Generator().manual_seed(args.seed)
+        torch.random.set_rng_state(cpu_rng.get_state())
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                torch.cuda.manual_seed(args.seed)
+        for batch in observations.split(args.batch_size):
+            terms = _batch_terms(encoder, decoder, batch, args.eval_draws)
+            totals.add_(torch.stack(terms), alpha=len(batch))
+    nll, kl = (totals / len(observations)).tolist()
+    if not (math.isfinite(nll) and math.isfinite(kl)):
+        raise FloatingPointError("Nonfinite held-out objective.")
+    return nll, kl
+
+
 def _fit(
-    family: str, observations: torch.Tensor, args: argparse.Namespace
-) -> ProbabilisticModel:
+    family: str,
+    observations: torch.Tensor,
+    held_out: torch.Tensor,
+    args: argparse.Namespace,
+) -> tuple[ProbabilisticModel, list[dict[str, int | float]]]:
     torch.manual_seed(args.seed)
     device = observations.device
     encoder_backbone = ShallowMLPDescriptor(args.observed_dim, args.hidden_dim)
@@ -118,6 +177,7 @@ def _fit(
     # Use the same batch order in both fits despite different posterior samplers.
     order_rng = torch.Generator(device=device).manual_seed(args.seed)
     n_examples = len(observations)
+    history: list[dict[str, int | float]] = []
 
     for epoch in range(1, args.epochs + 1):
         totals = observations.new_zeros(2)
@@ -125,16 +185,7 @@ def _fit(
         for indices in order.split(args.batch_size):
             batch = observations.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
-            posterior = encoder(batch)
-            z = posterior.rsample((args.train_draws,))
-            nll = -decoder(z).log_prob(batch).sum(dim=-1).mean()
-            if isinstance(posterior, AnisotropicSphericalTNBBeta):
-                kl = posterior.log_prob(z).mean() + log_surface_area(args.latent_dim)
-            else:
-                cross_entropy = 0.5 * (
-                    posterior.mean.square() + posterior.variance + math.log(2 * math.pi)
-                ).sum(dim=-1)
-                kl = (cross_entropy - posterior.entropy()).mean()
+            nll, kl = _batch_terms(encoder, decoder, batch, args.train_draws)
             (nll + kl).backward()
             optimizer.step()
             totals.add_(torch.stack((nll.detach(), kl.detach())), alpha=len(batch))
@@ -147,17 +198,25 @@ def _fit(
                 f"{family} epoch {epoch}: NLL={nll_mean:.4f} KL={kl_mean:.4f}",
                 flush=True,
             )
-    return encoder.eval()
+        if epoch % 10 == 0 or epoch == args.epochs:
+            nll, kl = _held_out_metrics(encoder.eval(), decoder.eval(), held_out, args)
+            history.append({"epoch": epoch, "nll": nll, "kl": kl, "elbo": -(nll + kl)})
+            print(
+                f"{family} held-out epoch {epoch}: NLL={nll:.4f} KL={kl:.4f}",
+                flush=True,
+            )
+            encoder.train()
+            decoder.train()
+    return encoder.eval(), history
 
 
 @torch.no_grad()
-def _sample_test(
+def _sample_posterior(
     encoder: ProbabilisticModel,
     observations: torch.Tensor,
     device: torch.device,
     args: argparse.Namespace,
 ) -> torch.Tensor:
-    torch.manual_seed(args.seed)
     samples = observations.new_empty(
         (len(observations), args.posterior_draws, args.latent_dim)
     )
@@ -167,7 +226,7 @@ def _sample_test(
         draws = posterior.sample((args.posterior_draws,))
         samples[start:stop] = draws.movedim(0, 1).cpu()
     if not torch.isfinite(samples).all():
-        raise FloatingPointError("Nonfinite held-out posterior samples.")
+        raise FloatingPointError("Nonfinite posterior samples.")
     return samples
 
 
@@ -216,11 +275,30 @@ def main() -> None:
         device_name = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
     observed_train = data.train.observed.to(device)
+    observed_test = data.test.observed.to(device)
+    probe_rng = torch.Generator().manual_seed(args.data_seed)
+    probe_indices = torch.randperm(len(data.train.observed), generator=probe_rng)[
+        : args.probe_train_size
+    ]
     posterior_samples = {}
+    held_out_metrics = {}
+    probe_metrics = {}
     for family in ("gaussian", "stnb"):
-        encoder = _fit(family, observed_train, args)
-        posterior_samples[family] = _sample_test(
-            encoder, data.test.observed, device, args
+        encoder, held_out_metrics[family] = _fit(
+            family, observed_train, observed_test, args
+        )
+        torch.manual_seed(args.seed)
+        samples = _sample_posterior(encoder, data.test.observed, device, args)
+        posterior_samples[family] = samples
+        train_means = _sample_posterior(
+            encoder, data.train.observed[probe_indices], device, args
+        ).mean(dim=1)
+        probe_metrics[family] = ridge_probe_metrics(
+            train_means,
+            data.train.latents[probe_indices],
+            samples.mean(dim=1),
+            data.test.latents,
+            args.probe_ridge,
         )
         del encoder
 
@@ -243,6 +321,8 @@ def main() -> None:
                 "classes": data.test.classes.clone(),
             },
             "posterior_samples": posterior_samples,
+            "held_out_metrics": held_out_metrics,
+            "probe_metrics": probe_metrics,
         },
     )
     print(f"Wrote {args.output}", flush=True)
